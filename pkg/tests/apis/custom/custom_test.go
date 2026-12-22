@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	appmanifestv1alpha2 "github.com/grafana/grafana-app-sdk/app/appmanifest/v1alpha2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apidiscoveryv2 "k8s.io/api/apidiscovery/v2"
@@ -16,9 +17,12 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/discovery"
+	"k8s.io/kube-openapi/pkg/spec3"
 
 	customv0alpha1 "github.com/grafana/grafana/apps/custom/pkg/apis/custom/v0alpha1"
 	"github.com/grafana/grafana/apps/custom/pkg/manifests"
+	"github.com/grafana/grafana/pkg/apimachinery/utils"
+	"github.com/grafana/grafana/pkg/services/apiserver/kindstore"
 	"github.com/grafana/grafana/pkg/services/featuremgmt"
 	"github.com/grafana/grafana/pkg/tests/apis"
 	"github.com/grafana/grafana/pkg/tests/testinfra"
@@ -84,7 +88,19 @@ func TestIntegrationCustomApp(t *testing.T) {
 	require.False(t, listedFor(admin), "nothing is listed before it is defined")
 	_, err := adminAPIs.Resource.Create(ctx, customAPIObject("inventory"), metav1.CreateOptions{})
 	require.NoError(t, err)
-	_, err = adminKinds.Resource.Create(ctx, customKindObject("inventory", "Widget", "widgets"), metav1.CreateOptions{})
+	definition := customKindObject("inventory", "Widget", "widgets")
+	versions, _, err := unstructured.NestedSlice(definition.Object, "spec", "versions")
+	require.NoError(t, err)
+	titleSchema := versions[0].(map[string]any)["schema"].(map[string]any)["properties"].(map[string]any)["title"].(map[string]any)
+	marker := map[string]any{
+		"kind": "Team", "verb": "ownedBy", "direction": "outgoing",
+		"const": "metadata, not a constraint",
+	}
+	titleSchema["x-catalog-type"] = "relationship"
+	titleSchema["x-catalog-ref"] = marker
+	titleSchema["minLength"] = int64(2)
+	require.NoError(t, unstructured.SetNestedSlice(definition.Object, versions, "spec", "versions"))
+	_, err = adminKinds.Resource.Create(ctx, definition, metav1.CreateOptions{})
 	require.NoError(t, err)
 
 	t.Run("admission", func(t *testing.T) {
@@ -105,13 +121,13 @@ func TestIntegrationCustomApp(t *testing.T) {
 		bad := customKindObject("inventory", "Gizmo", "gizmos")
 		bad.SetName("gizmo")
 		_, err = adminKinds.Resource.Create(ctx, bad, metav1.CreateOptions{})
-		assert.ErrorContains(t, err, `name must be "gizmos.inventory"`)
+		assert.ErrorContains(t, err, `name must be "inventory.gizmos"`)
 
 		err = adminAPIs.Resource.Delete(ctx, "inventory", metav1.DeleteOptions{})
-		assert.ErrorContains(t, err, "is used by custom kinds widgets.inventory")
+		assert.ErrorContains(t, err, "is used by custom kinds inventory.widgets")
 
 		// The api, kind and resource are fixed once created.
-		stored, err := adminKinds.Resource.Get(ctx, "widgets.inventory", metav1.GetOptions{})
+		stored, err := adminKinds.Resource.Get(ctx, "inventory.widgets", metav1.GetOptions{})
 		require.NoError(t, err)
 		require.NoError(t, unstructured.SetNestedField(stored.Object, "Gizmo", "spec", "kind"))
 		_, err = adminKinds.Resource.Update(ctx, stored, metav1.UpdateOptions{})
@@ -123,7 +139,7 @@ func TestIntegrationCustomApp(t *testing.T) {
 		list, err := viewerKinds.Resource.List(ctx, metav1.ListOptions{})
 		require.NoError(t, err)
 		require.Len(t, list.Items, 1)
-		assert.Equal(t, "widgets.inventory", list.Items[0].GetName())
+		assert.Equal(t, "inventory.widgets", list.Items[0].GetName())
 
 		// custom:reader is bound to Viewer, so a user without a basic role gets nothing.
 		noneKinds := helper.GetResourceClient(apis.ResourceClientArgs{User: helper.Org1.None, GVR: kindsGVR})
@@ -162,6 +178,9 @@ func TestIntegrationCustomApp(t *testing.T) {
 		created, err := client.Resource.Create(ctx, widgetObject(group, "first"), metav1.CreateOptions{})
 		require.NoError(t, err)
 		require.Equal(t, "first", created.GetName())
+		meta, err := utils.MetaAccessor(created)
+		require.NoError(t, err)
+		require.Equal(t, admin.Identity.GetUID(), meta.GetCreatedBy(), "the caller is recorded, not the router that stored it")
 
 		got, err := client.Resource.Get(ctx, "first", metav1.GetOptions{})
 		require.NoError(t, err)
@@ -173,6 +192,44 @@ func TestIntegrationCustomApp(t *testing.T) {
 		require.Len(t, list.Items, 1)
 
 		require.NoError(t, client.Resource.Delete(ctx, "first", metav1.DeleteOptions{}))
+	})
+
+	t.Run("vendor extensions survive storage and discovery", func(t *testing.T) {
+		stored, err := adminKinds.Resource.Get(ctx, "inventory.widgets", metav1.GetOptions{})
+		require.NoError(t, err)
+		storedVersions, _, err := unstructured.NestedSlice(stored.Object, "spec", "versions")
+		require.NoError(t, err)
+		assert.Equal(t, versions, storedVersions)
+
+		var manifest appmanifestv1alpha2.AppManifest
+		rsp := apis.DoRequest(helper, apis.RequestParams{User: admin, Path: "/apis/discovery/v1alpha2/manifests/" + group}, &manifest)
+		require.Equal(t, http.StatusOK, rsp.Response.StatusCode, string(rsp.Body))
+		require.Len(t, manifest.Spec.Versions, 1)
+		require.Len(t, manifest.Spec.Versions[0].Kinds, 1)
+		raw := manifest.Spec.Versions[0].Kinds[0].Schemas["Widget"].(map[string]any)
+		field := raw["properties"].(map[string]any)["spec"].(map[string]any)["properties"].(map[string]any)["title"].(map[string]any)
+		assert.Equal(t, "relationship", field["x-catalog-type"])
+		assert.Equal(t, marker, field["x-catalog-ref"])
+
+		var document spec3.OpenAPI
+		openapiResponse := apis.DoRequest(helper, apis.RequestParams{User: admin, Path: "/openapi/v3/apis/" + group + "/" + manifests.Version}, &document)
+		require.Equal(t, http.StatusOK, openapiResponse.Response.StatusCode, string(openapiResponse.Body))
+		require.NotNil(t, document.Components)
+		kind := document.Components.Schemas[kindstore.OpenAPIName(widgets.GroupVersion().WithKind("Widget"))]
+		require.NotNil(t, kind)
+		servedField := kind.Properties["spec"].Properties["title"]
+		assert.Equal(t, "relationship", servedField.Extensions["x-catalog-type"])
+		assert.Equal(t, marker, servedField.Extensions["x-catalog-ref"])
+	})
+
+	t.Run("vendor extensions do not replace schema validation", func(t *testing.T) {
+		client := helper.GetResourceClient(apis.ResourceClientArgs{User: admin, GVR: widgets})
+		for _, title := range []any{"a", int64(42)} {
+			invalid := widgetObject(group, "invalid")
+			require.NoError(t, unstructured.SetNestedField(invalid.Object, title, "spec", "title"))
+			_, err := client.Resource.Create(ctx, invalid, metav1.CreateOptions{})
+			assert.True(t, apierrors.IsInvalid(err), "got %v", err)
+		}
 	})
 
 	t.Run("basic roles decide access to the objects", func(t *testing.T) {
@@ -207,7 +264,7 @@ func TestIntegrationCustomApp(t *testing.T) {
 		client := helper.GetResourceClient(apis.ResourceClientArgs{User: admin, GVR: widgets})
 		_, err := client.Resource.Create(ctx, widgetObject(group, "retained"), metav1.CreateOptions{})
 		require.NoError(t, err)
-		require.NoError(t, adminKinds.Resource.Delete(ctx, "widgets.inventory", metav1.DeleteOptions{}))
+		require.NoError(t, adminKinds.Resource.Delete(ctx, "inventory.widgets", metav1.DeleteOptions{}))
 		require.EventuallyWithT(t, func(c *assert.CollectT) {
 			assert.False(c, listedFor(admin))
 		}, 10*time.Second, 200*time.Millisecond)
@@ -224,7 +281,7 @@ func TestIntegrationCustomApp(t *testing.T) {
 		_, err = client.Resource.Get(ctx, "retained", metav1.GetOptions{})
 		require.NoError(t, err, "recreating the definition exposes retained objects")
 		require.NoError(t, client.Resource.Delete(ctx, "retained", metav1.DeleteOptions{}))
-		require.NoError(t, adminKinds.Resource.Delete(ctx, "widgets.inventory", metav1.DeleteOptions{}))
+		require.NoError(t, adminKinds.Resource.Delete(ctx, "inventory.widgets", metav1.DeleteOptions{}))
 		require.NoError(t, adminAPIs.Resource.Delete(ctx, "inventory", metav1.DeleteOptions{}))
 	})
 }
@@ -305,7 +362,7 @@ func customKindObject(api, kind, resource string) *unstructured.Unstructured {
 	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": customv0alpha1.GroupVersion.String(),
 		"kind":       "CustomKind",
-		"metadata":   map[string]any{"name": manifests.KindName(resource, api)},
+		"metadata":   map[string]any{"name": manifests.KindName(api, resource)},
 		"spec": map[string]any{
 			"api":      api,
 			"kind":     kind,
